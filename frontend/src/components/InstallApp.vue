@@ -13,11 +13,14 @@
         <i class="fa-solid fa-download mr-2"></i>{{ installing ? 'Inasakinisha...' : 'Install App' }}
       </button>
       <div v-else class="text-xs text-white/50 mt-3 leading-relaxed">
-        <button v-if="isAndroid" @click="openInChrome" class="ig-btn ig-btn-outline w-full mb-2">
-          <i class="fa-brands fa-chrome mr-2"></i>Fungua kwa Chrome u-Install
-        </button>
+        <div v-if="isAndroid" class="mb-2 p-3 rounded-xl bg-black/30 border border-[#1e1e2a] text-white/70 space-y-1 text-left">
+          <p class="font-semibold text-white">Kufungua portal kwa Chrome:</p>
+          <p>1. Funga browser hii, kisha ufungue app ya <b class="text-white">Chrome</b>.</p>
+          <p>2. Katika Chrome andika anwani ya portal: <b class="text-white break-all">{{ portalAddress }}</b></p>
+          <p>3. Gusa menu <b class="text-white">⋮</b> → <b class="text-white">Install app</b> / <b class="text-white">Add to Home screen</b>.</p>
+        </div>
         <p v-if="isIos">iPhone: gusa kitufe cha <b class="text-white">Share</b> (<i class="fa-solid fa-arrow-up-from-bracket"></i>) kisha chagua <b class="text-white">Add to Home Screen</b>.</p>
-        <p v-else>Browser menu <b class="text-white">⋮</b> → <b class="text-white">Add to Home screen</b> / <b class="text-white">Install app</b>.</p>
+        <p v-else-if="!isAndroid">Browser menu <b class="text-white">⋮</b> → <b class="text-white">Add to Home screen</b> / <b class="text-white">Install app</b>.</p>
       </div>
     </div>
 
@@ -36,9 +39,12 @@
         <button v-if="canInstall" @click="installFromPopup" :disabled="installing" class="ig-btn ig-btn-primary w-full mb-2 disabled:opacity-60">
           <i class="fa-solid fa-download mr-2"></i>{{ installing ? 'Inasakinisha...' : 'Install Now' }}
         </button>
-        <button v-if="isAndroid && !canInstall" @click="openInChrome" class="ig-btn ig-btn-outline w-full mb-2">
-          <i class="fa-brands fa-chrome mr-2"></i>Fungua kwa Chrome kisha Sakinisha
-        </button>
+        <div v-if="isAndroid && !canInstall" class="mb-2 p-3 rounded-xl bg-black/30 border border-[#1e1e2a] text-white/70 text-xs leading-relaxed space-y-1 text-left">
+          <p class="font-semibold text-white">Kufungua portal kwa Chrome:</p>
+          <p>1. Funga browser hii, kisha ufungue app ya <b class="text-white">Chrome</b>.</p>
+          <p>2. Katika Chrome andika anwani ya portal: <b class="text-white break-all">{{ portalAddress }}</b></p>
+          <p>3. Gusa menu <b class="text-white">⋮</b> → <b class="text-white">Install app</b> / <b class="text-white">Add to Home screen</b>.</p>
+        </div>
         <button v-if="isIos && !canInstall" class="ig-btn ig-btn-outline w-full mb-2" disabled>
           <i class="fa-brands fa-apple mr-2"></i>Gusa Share → Add to Home Screen
         </button>
@@ -56,6 +62,7 @@ const isStandalone = ref(false)
 const isIos = ref(false)
 const isAndroid = ref(false)
 const showPopup = ref(false)
+const portalAddress = ref('')
 let deferredPrompt = null
 
 function usePrompt(prompt) {
@@ -82,7 +89,6 @@ async function install() {
   const prompt = deferredPrompt || window.deferredPrompt
   if (!prompt || typeof prompt.prompt !== 'function') {
     canInstall.value = false
-    if (isAndroid.value) openInChrome()
     return
   }
 
@@ -99,7 +105,6 @@ async function install() {
     }
   } catch {
     canInstall.value = false
-    if (isAndroid.value) openInChrome()
   } finally {
     installing.value = false
     deferredPrompt = null
@@ -123,17 +128,11 @@ function onInstalled() {
   window.deferredPrompt = null
 }
 
-function openInChrome() {
-  const scheme = window.location.protocol === 'http:' ? 'http' : 'https'
-  const target = `${window.location.protocol}//${window.location.host}${window.location.pathname}${window.location.search}`
-  const path = `${window.location.host}${window.location.pathname}${window.location.search}`
-  window.location.href = `intent://${path}#Intent;scheme=${scheme};package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(target)};end`
-}
-
 onMounted(() => {
   isStandalone.value = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true
   isIos.value = /iphone|ipad|ipod/i.test(window.navigator.userAgent)
   isAndroid.value = /android/i.test(window.navigator.userAgent)
+  portalAddress.value = window.location.host
 
   // Prompt may have been captured in index.html before Vue mounted.
   if (window.isSecureContext) {
