@@ -18,7 +18,18 @@
 #                                     changed. Writes nothing at all (not even
 #                                     the status file).
 #
-# Exit codes: 0 = ok, 2 = preflight refusal, 3 = cannot verify safely.
+# Apply transaction (apply mode): generate candidate -> validate it ->
+# peer-preservation check -> apply candidate to LIVE wg0 -> persist candidate
+# to wg0.conf atomically -> record .wg-applied-at + publish success. Success
+# is recorded ONLY after both live application and persistence succeed. If
+# persistence fails after a successful live apply, the live interface is
+# rolled back to the previous config before failure is reported. There is
+# no atomicity across kernel interface + filesystem; see the APPLY section.
+# Every failure preserves the .apply trigger (timer/path retry) and never
+# updates .wg-applied-at or publishes a successful status.
+#
+# Exit codes: 0 = ok, 2 = preflight refusal, 3 = cannot verify safely,
+#             4 = apply failed (live apply, persistence, or timestamp).
 #
 # HB_WG_PREFIX is a test-only prefix for all five host paths. Production runs
 # with it unset, i.e. the absolute /etc/wireguard and /run paths below.
@@ -40,12 +51,21 @@ case "${1:-}" in
 esac
 
 # Temporary paths cleaned up on EVERY exit: the preflight candidate and the
-# live-peer snapshot. Apply mode never uses CANDIDATE_TMP, so it is untouched.
+# live-peer snapshot, plus (apply mode) the candidate beside wg0.conf, the
+# stripped-config capture (contains the interface PrivateKey) and the
+# previous-config rollback copy (also contains it). All are created with
+# mktemp (mode 600) and removed here if an earlier explicit removal missed.
 LIVE_TMP=""
 CANDIDATE_TMP=""
+CANDIDATE=""
+STRIPPED_TMP=""
+PREV_TMP=""
 cleanup() {
     [ -n "$LIVE_TMP" ] && rm -f "$LIVE_TMP"
     [ -n "$CANDIDATE_TMP" ] && rm -f "$CANDIDATE_TMP"
+    [ -n "$CANDIDATE" ] && rm -f "$CANDIDATE"
+    [ -n "$STRIPPED_TMP" ] && rm -f "$STRIPPED_TMP"
+    [ -n "$PREV_TMP" ] && rm -f "$PREV_TMP"
     return 0
 }
 trap cleanup EXIT
@@ -85,10 +105,17 @@ if [ "$MODE" = 'apply' ]; then
 fi
 
 # ── STATUS (aggregate, public state only; no keys are ever written) ──────
+# Existing fields are unchanged for current consumers (utils/wireguard.js
+# spreads this JSON and reads running/activePeers/peerHandshakes/updatedAt).
+# applyFailed/applyError are purely additive: applyError is always one of
+# the static internal codes passed by fail_apply, never command output.
 publish_status() {
     apply_blocked="$1"
     blocked_peers="${2:-[]}"
+    apply_failed="${3:-false}"
+    apply_error="${4:-}"
     [ -n "$blocked_peers" ] || blocked_peers="[]"
+    [ -n "$apply_failed" ] || apply_failed="false"
 
     running=false
     ip link show wg0 >/dev/null 2>&1 && running=true
@@ -100,8 +127,100 @@ publish_status() {
     allowed=$(wg show wg0 allowed-ips 2>/dev/null \
         | awk -F'[ \t]+' 'BEGIN { sep = "" } { for (i = 2; i <= NF; i++) { split($i, a, "/"); if (a[1] != "") { printf "%s\"%s\"", sep, a[1]; sep = "," } } }')
 
-    printf '{"running":%s,"listenPort":%d,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"applyBlocked":%s,"applyBlockedPeers":[%s],"updatedAt":%d}\n' \
-        "$running" "$lport" "$peers" "$active" "$handshakes" "$allowed" "$apply_blocked" "$blocked_peers" "$(date +%s)" > "$STATUS"
+    printf '{"running":%s,"listenPort":%d,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"applyBlocked":%s,"applyBlockedPeers":[%s],"applyFailed":%s,"applyError":"%s","updatedAt":%d}\n' \
+        "$running" "$lport" "$peers" "$active" "$handshakes" "$allowed" "$apply_blocked" "$blocked_peers" "$apply_failed" "$apply_error" "$(date +%s)" > "$STATUS"
+}
+
+# ── APPLY FAILURE / TRANSACTION HELPERS ───────────────────────────────────
+# fail_apply is the ONLY exit path for a failed apply. It never touches
+# .wg-applied-at, never removes .apply (the 60s timer and the path unit
+# simply re-run the watcher, which recomputes the candidate from the
+# still-persisted previous wg0.conf), discards the unpersisted candidate,
+# publishes a distinguishable failure status (applyFailed=true) and exits
+# non-zero so systemd records the service failure. Its log line contains
+# only a static internal error code — command stderr is never forwarded,
+# because wg/wg-quick diagnostics must not be risked near key material.
+fail_apply() {
+    fail_code="$1"
+    fail_rc="$2"
+    echo "ERROR: HotBando WireGuard apply failed ($fail_code); success NOT recorded (.apply preserved for timer/path retry)" >&2
+    [ -n "$CANDIDATE" ] && rm -f "$CANDIDATE" 2>/dev/null || true
+    publish_status false "" true "$fail_code"
+    exit "$fail_rc"
+}
+
+# Validate a candidate config file without ever printing its contents:
+# an [Interface] section and a PrivateKey setting must be present
+# (presence only — the value is never read into a log or status), and
+# wg-quick must be able to strip it (syntax wg-quick understands).
+validate_candidate() {
+    validate_src="$1"
+    [ -f "$validate_src" ] || return 1
+    grep -q '^[[:space:]]*\[Interface\]' "$validate_src" 2>/dev/null || return 1
+    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$validate_src" 2>/dev/null || return 1
+    STRIPPED_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-stripped.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$STRIPPED_TMP" 2>/dev/null || true
+    wg-quick strip "$validate_src" > "$STRIPPED_TMP" 2>/dev/null
+    validate_rc=$?
+    rm -f "$STRIPPED_TMP" 2>/dev/null || true
+    STRIPPED_TMP=""
+    [ "$validate_rc" -eq 0 ]
+}
+
+# Apply config file $1 to the LIVE wg0 interface. The source is always the
+# candidate (or, for rollback, the previous-config copy) — never the
+# interface name: once persistence moves to AFTER live application,
+# `wg-quick strip wg0` would strip the OLD on-disk wg0.conf and silently
+# re-apply the stale config while reporting success. Each attempt captures
+# the freshly stripped config (which contains the PrivateKey) in a private
+# temp file, so BOTH the strip and the syncconf exit codes are observable
+# (process substitution would hide the strip's exit code entirely). The
+# fallback is a second attempt that re-strips the SAME source from scratch:
+# a technically correct retry of the same candidate input for a transient
+# first failure, never a different (e.g. stale on-disk) config.
+apply_live_from() {
+    live_src="$1"
+    attempt=1
+    while [ "$attempt" -le 2 ]; do
+        STRIPPED_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-stripped.XXXXXX" 2>/dev/null) || return 1
+        chmod 600 "$STRIPPED_TMP" 2>/dev/null || true
+        wg-quick strip "$live_src" > "$STRIPPED_TMP" 2>/dev/null
+        strip_rc=$?
+        sync_rc=1
+        if [ "$strip_rc" -eq 0 ]; then
+            wg syncconf wg0 < "$STRIPPED_TMP" 2>/dev/null
+            sync_rc=$?
+        fi
+        rm -f "$STRIPPED_TMP" 2>/dev/null || true
+        STRIPPED_TMP=""
+        [ "$sync_rc" -eq 0 ] && return 0
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+# Best-effort restore of the previous live config from the PREV_TMP copy
+# taken before any live change. Used when persistence fails after a
+# successful live apply, and when a failed syncconf may have left the
+# live interface in an unknown state.
+rollback_live() {
+    [ -n "$PREV_TMP" ] && [ -f "$PREV_TMP" ] || return 1
+    apply_live_from "$PREV_TMP"
+}
+
+# Roll the live interface back to the previous config, then report the
+# original failure ($1) via fail_apply. If the rollback ALSO fails, the
+# divergence is reported loudly as rollback-failed instead: live wg0 then
+# differs from the saved wg0.conf and needs manual reconciliation (the
+# next timer run still retries the candidate from the saved config).
+# Never returns.
+fail_with_rollback() {
+    rollback_code="$1"
+    if rollback_live; then
+        fail_apply "$rollback_code" 4
+    fi
+    echo "CRITICAL: could not restore previous wg0 config after $rollback_code; live wg0 may differ from wg0.conf — manual reconciliation required (next timer run retries from the saved config)" >&2
+    fail_apply "rollback-failed" 4
 }
 
 CHANGED=0
@@ -366,9 +485,12 @@ if [ "$BLOCKED" = '1' ]; then
         echo "PREFLIGHT FAILED: wg0.conf and wg0 were not modified" >&2
         exit 2
     fi
-    # Apply mode: consume the trigger (as every run does) so a blocked run
-    # cannot immediately re-arm the path unit, but publish read-only status
-    # so the dashboard keeps working and can see the blocked state.
+    # Apply mode: a peer-preservation refusal is deterministic, so consume
+    # the trigger so it cannot immediately re-arm the path unit in a loop;
+    # the 60s timer still re-evaluates (and re-publishes) every interval.
+    # Execution failures further below behave differently on purpose: they
+    # go through fail_apply, which PRESERVES .apply for retry. Publish
+    # read-only status so the dashboard can see the blocked state.
     rm -f "$PEERS_DIR/.apply" 2>/dev/null || true
     BLOCKED_JSON=$(printf '%s\n' "$PREFLIGHT_OUT" | awk -F'\t' 'NF > 1 { printf "%s\"%s\"", (c++ ? "," : ""), $2 }')
     publish_status true "$BLOCKED_JSON"
@@ -381,29 +503,113 @@ if [ "$MODE" = 'preflight' ]; then
 fi
 
 # ── APPLY ─────────────────────────────────────────────────────────────────
-# Preflight passed. The rename is atomic (same directory / same filesystem)
-# and happens while holding the same lock as the preflight above.
-if [ "$CHANGED" = '1' ] && [ -f "$CANDIDATE" ]; then
-    chmod 600 "$CANDIDATE" 2>/dev/null || true
-    if ! mv -f "$CANDIDATE" "$CONF"; then
-        echo "ERROR: could not install the new wg0.conf" >&2
-        exit 3
+# Preflight passed. Transaction, in order, all under the lock taken above:
+#   validate candidate -> apply to LIVE wg0 -> persist atomically ->
+#   record timestamp -> publish success -> consume .apply.
+# The persist rename is atomic (same directory / same filesystem), but
+# there is NO atomicity across the kernel interface and the filesystem:
+# a crash between live apply and persist leaves live=candidate,
+# saved=previous. That window is closed on the reported paths here:
+# persistence failure triggers a live rollback to the previous config
+# before any failure is reported, and if the rollback also fails the
+# result is a loud rollback-failed report (status + CRITICAL journal line,
+# .apply preserved) — the next timer run recomputes the candidate from
+# the unchanged saved config and retries, reconciling the divergence.
+# A crash (power loss / SIGKILL) inside the window cannot be rolled back
+# by this script; on the next run CHANGED=1 again (saved config is still
+# the previous one), so the candidate is re-applied and persisted — the
+# only leftover is that the live interface briefly ran the candidate
+# while wg0.conf still described the previous config.
+if [ "$PY_OK" -ne 1 ]; then
+    # No rewrite engine: the candidate is unknown, so "no change" would be
+    # a guess. Refuse like preflight mode already does.
+    fail_apply "python3-unavailable" 3
+fi
+if [ ! -f "$CONF" ]; then
+    fail_apply "config-missing" 3
+fi
+if [ "$CHANGED" = '1' ] && [ ! -f "$CANDIDATE" ]; then
+    fail_apply "invalid-candidate" 4
+fi
+
+# Preserve the currently persisted config for rollback BEFORE any live
+# change. A copy that cannot be taken means rollback would be impossible,
+# so refuse while nothing has been touched yet.
+PREV_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-prev.XXXXXX" 2>/dev/null) || fail_apply "backup-failed" 3
+chmod 600 "$PREV_TMP" 2>/dev/null || true
+if ! cp "$CONF" "$PREV_TMP" 2>/dev/null; then
+    fail_apply "backup-failed" 3
+fi
+
+# NEXT_CONF is the candidate file when CHANGED=1, else wg0.conf itself.
+if ! validate_candidate "$NEXT_CONF"; then
+    fail_apply "invalid-candidate" 4
+fi
+
+APPLY_NEEDED=0
+if [ "$CHANGED" = '1' ] || [ ! -f "$APPLIED_AT" ] || [ -f "$PEERS_DIR/.apply" ]; then
+    APPLY_NEEDED=1
+fi
+
+INTERFACE_UP=0
+STARTED=0
+if command -v ip >/dev/null 2>&1 && ip link show wg0 >/dev/null 2>&1; then
+    INTERFACE_UP=1
+fi
+
+if [ "$INTERFACE_UP" -eq 0 ]; then
+    # wg-quick up wg0 reads the persisted wg0.conf by name — by design
+    # still the PREVIOUS config here, because persistence happens only
+    # after a successful live apply. Bring the interface up with it (its
+    # result is checked; a failed start records no success), then apply
+    # the candidate live immediately below. The rewrite engine only ever
+    # changes the managed peer block, so the candidate's [Interface]
+    # section is identical to the persisted one used for bring-up.
+    if ! wg-quick up wg0 >/dev/null 2>&1; then
+        fail_apply "wg-quick-up-failed" 4
+    fi
+    if command -v ip >/dev/null 2>&1 && ! ip link show wg0 >/dev/null 2>&1; then
+        fail_apply "wg-quick-up-failed" 4
+    fi
+    INTERFACE_UP=1
+    STARTED=1
+fi
+
+if [ "$APPLY_NEEDED" -eq 1 ]; then
+    if ! apply_live_from "$NEXT_CONF"; then
+        # Both syncconf attempts failed. A parse-level failure normally
+        # leaves the live interface untouched, but do not rely on it:
+        # best-effort restore of the previous live config first.
+        fail_with_rollback "syncconf-failed"
+    fi
+
+    # Live wg0 now runs the candidate. Persist it atomically only now.
+    # A candidate that vanished between validation and now (or a failed
+    # rename) is a persistence failure like any other: roll back and
+    # report it — never fall through to the success recording below.
+    if [ "$CHANGED" = '1' ]; then
+        if [ ! -f "$CANDIDATE" ]; then
+            fail_with_rollback "persist-failed"
+        fi
+        chmod 600 "$CANDIDATE" 2>/dev/null || true
+        if ! mv -f "$CANDIDATE" "$CONF"; then
+            fail_with_rollback "persist-failed"
+        fi
+    fi
+
+    if ! date +%s > "$APPLIED_AT"; then
+        fail_apply "timestamp-failed" 4
+    fi
+elif [ "$STARTED" -eq 1 ]; then
+    # Interface had to be started in this run and already runs the
+    # (unchanged) persisted config: record the bring-up, as before.
+    if ! date +%s > "$APPLIED_AT"; then
+        fail_apply "timestamp-failed" 4
     fi
 fi
 
-if [ -f "$CONF" ]; then
-    if ip link show wg0 >/dev/null 2>&1; then
-        if [ "${CHANGED:-0}" = "1" ] || [ ! -f "$APPLIED_AT" ] || [ -f "$PEERS_DIR/.apply" ]; then
-            if ! wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null; then
-                wg syncconf wg0 <(wg-quick strip "$CONF") 2>/dev/null || true
-            fi
-            date +%s > "$APPLIED_AT"
-        fi
-    else
-        wg-quick up wg0 >/dev/null 2>&1 || true
-        date +%s > "$APPLIED_AT"
-    fi
-fi
+# Full success (or a verified no-change run): only now consume the trigger
+# and publish the successful status.
 rm -f "$PEERS_DIR/.apply" 2>/dev/null || true
 
 publish_status false ""

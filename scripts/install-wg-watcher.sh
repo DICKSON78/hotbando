@@ -39,6 +39,15 @@ if [ ! -f "$CONF" ]; then
     echo "ERROR: $CONF not found - is the host WireGuard hub installed?" >&2
     exit 1
 fi
+# The watcher refuses to run without these (flock/python3) or cannot apply
+# without them (wg/wg-quick/ip). Fail BEFORE changing anything on the host
+# instead of enabling units that can only fail.
+for cmd in flock python3 wg wg-quick ip; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command not found: $cmd" >&2
+        exit 1
+    fi
+done
 
 # -------------- 1. Guard: never clobber a differently-pathed existing watcher --------------
 for unit in hotbando-wg-apply.service; do
