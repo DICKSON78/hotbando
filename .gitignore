@@ -16,3 +16,4 @@ Modelfile
 data/host-arp.txt
 *-summary.md
 backups/
+.env.production
