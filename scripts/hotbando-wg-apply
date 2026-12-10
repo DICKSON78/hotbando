@@ -8,36 +8,259 @@
 # applies it to the live wg0 interface.
 #
 # The app never receives the server private key and never writes wg0.conf.
+#
+# Usage:
+#   hotbando-wg-apply                 apply descriptors (default)
+#   hotbando-wg-apply --preflight     peer-preservation check ONLY. Computes
+#                                     the EXACT config the apply would write
+#                                     and refuses if any currently live peer
+#                                     would be removed or have its AllowedIPs
+#                                     changed. Writes nothing at all (not even
+#                                     the status file).
+#
+# Apply transaction (apply mode): generate candidate -> validate it ->
+# peer-preservation check -> apply candidate to LIVE wg0 -> persist candidate
+# to wg0.conf atomically -> record .wg-applied-at + publish success. Success
+# is recorded ONLY after both live application and persistence succeed. If
+# persistence fails after a successful live apply, the live interface is
+# rolled back to the previous config before failure is reported. There is
+# no atomicity across kernel interface + filesystem; see the APPLY section.
+# Every failure preserves the .apply trigger (timer/path retry) and never
+# updates .wg-applied-at or publishes a successful status.
+#
+# Exit codes: 0 = ok, 2 = preflight refusal, 3 = cannot verify safely,
+#             4 = apply failed (live apply, persistence, or timestamp).
+#
+# HB_WG_PREFIX is a test-only prefix for all five host paths. Production runs
+# with it unset, i.e. the absolute /etc/wireguard and /run paths below.
 
 set -u
 
-CONF=/etc/wireguard/wg0.conf
-PEERS_DIR=/etc/wireguard/hotbando-peers
-STATUS=/etc/wireguard/.wg-status-result
-APPLIED_AT=/etc/wireguard/.wg-applied-at
-LOCK=/run/hotbando-wg-apply.lock
+PREFIX="${HB_WG_PREFIX:-}"
+CONF="${PREFIX}/etc/wireguard/wg0.conf"
+PEERS_DIR="${PREFIX}/etc/wireguard/hotbando-peers"
+STATUS="${PREFIX}/etc/wireguard/.wg-status-result"
+APPLIED_AT="${PREFIX}/etc/wireguard/.wg-applied-at"
+LOCK="${PREFIX}/run/hotbando-wg-apply.lock"
 
-exec 9>"$LOCK" 2>/dev/null || true
-flock -n 9 2>/dev/null || exit 0
+MODE=apply
+case "${1:-}" in
+    --preflight) MODE=preflight ;;
+    ''|apply)    MODE=apply ;;
+    *) echo "usage: $0 [--preflight]" >&2; exit 64 ;;
+esac
 
-mkdir -p "$PEERS_DIR"
-chmod 700 "$PEERS_DIR" 2>/dev/null || true
+# Temporary paths cleaned up on EVERY exit: the preflight candidate and the
+# live-peer snapshot, plus (apply mode) the candidate beside wg0.conf, the
+# stripped-config capture (contains the interface PrivateKey) and the
+# previous-config rollback copy (also contains it). All are created with
+# mktemp (mode 600) and removed here if an earlier explicit removal missed.
+LIVE_TMP=""
+CANDIDATE_TMP=""
+CANDIDATE=""
+STRIPPED_TMP=""
+PREV_TMP=""
+cleanup() {
+    [ -n "$LIVE_TMP" ] && rm -f "$LIVE_TMP"
+    [ -n "$CANDIDATE_TMP" ] && rm -f "$CANDIDATE_TMP"
+    [ -n "$CANDIDATE" ] && rm -f "$CANDIDATE"
+    [ -n "$STRIPPED_TMP" ] && rm -f "$STRIPPED_TMP"
+    [ -n "$PREV_TMP" ] && rm -f "$PREV_TMP"
+    return 0
+}
+trap cleanup EXIT
+
+# The preflight and the write must share one critical section: both the
+# installer's early gate and this script's own apply take the same lock.
+# The lock file is opened read-write WITHOUT truncating it, so acquiring the
+# lock never clobbers a concurrent apply's lock contents.
+if ! command -v flock >/dev/null 2>&1; then
+    echo "ERROR: flock (util-linux) is missing; refusing to run without the apply lock" >&2
+    exit 3
+fi
+mkdir -p "$(dirname "$LOCK")" 2>/dev/null || true
+exec 9<>"$LOCK" || { echo "ERROR: cannot open apply lock: $LOCK" >&2; exit 3; }
+if ! flock -n 9 2>/dev/null; then
+    # Another apply holds the lock. Preflight must NEVER report success in this
+    # state (it would certify a config while a write is in flight); apply mode
+    # simply skips, since the path unit / timer will re-run it.
+    if [ "$MODE" = 'preflight' ]; then
+        echo "PREFLIGHT BLOCKED: another apply is running (lock held); refusing" >&2
+        exit 3
+    fi
+    exit 0
+fi
+
+# Apply mode: prepare the shared peer directory. Preflight mode must be
+# strictly read-only — it only READS descriptors and never creates or perms
+# the directory.
+if [ "$MODE" = 'apply' ]; then
+    mkdir -p "$PEERS_DIR"
+    # Only tighten the mode when it is actually wrong. chmod(2) always emits
+    # IN_ATTRIB on the directory, and hotbando-wg-apply.path watches this
+    # directory — an unconditional chmod would retrigger the service forever.
+    if [ "$(stat -c '%a' "$PEERS_DIR" 2>/dev/null)" != '700' ]; then
+        chmod 700 "$PEERS_DIR" 2>/dev/null || true
+    fi
+fi
+
+# ── STATUS (aggregate, public state only; no keys are ever written) ──────
+# Existing fields are unchanged for current consumers (utils/wireguard.js
+# spreads this JSON and reads running/activePeers/peerHandshakes/updatedAt).
+# applyFailed/applyError are purely additive: applyError is always one of
+# the static internal codes passed by fail_apply, never command output.
+publish_status() {
+    apply_blocked="$1"
+    blocked_peers="${2:-[]}"
+    apply_failed="${3:-false}"
+    apply_error="${4:-}"
+    [ -n "$blocked_peers" ] || blocked_peers="[]"
+    [ -n "$apply_failed" ] || apply_failed="false"
+
+    running=false
+    ip link show wg0 >/dev/null 2>&1 && running=true
+    lport=$(wg show wg0 listen-port 2>/dev/null || true); lport=${lport:-0}
+    peers=$(wg show wg0 peers 2>/dev/null | wc -l)
+    active=$(wg show wg0 latest-handshakes 2>/dev/null | awk '$2 > 0' | wc -l)
+    handshakes=$(wg show wg0 latest-handshakes 2>/dev/null \
+        | awk 'BEGIN { sep = "" } { printf "%s\"%s\":%s", sep, $1, $2; sep = "," }')
+    allowed=$(wg show wg0 allowed-ips 2>/dev/null \
+        | awk -F'[ \t]+' 'BEGIN { sep = "" } { for (i = 2; i <= NF; i++) { split($i, a, "/"); if (a[1] != "") { printf "%s\"%s\"", sep, a[1]; sep = "," } } }')
+
+    printf '{"running":%s,"listenPort":%d,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"applyBlocked":%s,"applyBlockedPeers":[%s],"applyFailed":%s,"applyError":"%s","updatedAt":%d}\n' \
+        "$running" "$lport" "$peers" "$active" "$handshakes" "$allowed" "$apply_blocked" "$blocked_peers" "$apply_failed" "$apply_error" "$(date +%s)" > "$STATUS"
+}
+
+# ── APPLY FAILURE / TRANSACTION HELPERS ───────────────────────────────────
+# fail_apply is the ONLY exit path for a failed apply. It never touches
+# .wg-applied-at, never removes .apply (the 60s timer and the path unit
+# simply re-run the watcher, which recomputes the candidate from the
+# still-persisted previous wg0.conf), discards the unpersisted candidate,
+# publishes a distinguishable failure status (applyFailed=true) and exits
+# non-zero so systemd records the service failure. Its log line contains
+# only a static internal error code — command stderr is never forwarded,
+# because wg/wg-quick diagnostics must not be risked near key material.
+fail_apply() {
+    fail_code="$1"
+    fail_rc="$2"
+    echo "ERROR: HotBando WireGuard apply failed ($fail_code); success NOT recorded (.apply preserved for timer/path retry)" >&2
+    [ -n "$CANDIDATE" ] && rm -f "$CANDIDATE" 2>/dev/null || true
+    publish_status false "" true "$fail_code"
+    exit "$fail_rc"
+}
+
+# Validate a candidate config file without ever printing its contents:
+# an [Interface] section and a PrivateKey setting must be present
+# (presence only — the value is never read into a log or status), and
+# wg-quick must be able to strip it (syntax wg-quick understands).
+validate_candidate() {
+    validate_src="$1"
+    [ -f "$validate_src" ] || return 1
+    grep -q '^[[:space:]]*\[Interface\]' "$validate_src" 2>/dev/null || return 1
+    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$validate_src" 2>/dev/null || return 1
+    STRIPPED_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-stripped.XXXXXX" 2>/dev/null) || return 1
+    chmod 600 "$STRIPPED_TMP" 2>/dev/null || true
+    wg-quick strip "$validate_src" > "$STRIPPED_TMP" 2>/dev/null
+    validate_rc=$?
+    rm -f "$STRIPPED_TMP" 2>/dev/null || true
+    STRIPPED_TMP=""
+    [ "$validate_rc" -eq 0 ]
+}
+
+# Apply config file $1 to the LIVE wg0 interface. The source is always the
+# candidate (or, for rollback, the previous-config copy) — never the
+# interface name: once persistence moves to AFTER live application,
+# `wg-quick strip wg0` would strip the OLD on-disk wg0.conf and silently
+# re-apply the stale config while reporting success. Each attempt captures
+# the freshly stripped config (which contains the PrivateKey) in a private
+# temp file, so BOTH the strip and the syncconf exit codes are observable
+# (process substitution would hide the strip's exit code entirely). The
+# fallback is a second attempt that re-strips the SAME source from scratch:
+# a technically correct retry of the same candidate input for a transient
+# first failure, never a different (e.g. stale on-disk) config.
+apply_live_from() {
+    live_src="$1"
+    attempt=1
+    while [ "$attempt" -le 2 ]; do
+        STRIPPED_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-stripped.XXXXXX" 2>/dev/null) || return 1
+        chmod 600 "$STRIPPED_TMP" 2>/dev/null || true
+        wg-quick strip "$live_src" > "$STRIPPED_TMP" 2>/dev/null
+        strip_rc=$?
+        sync_rc=1
+        if [ "$strip_rc" -eq 0 ]; then
+            wg syncconf wg0 < "$STRIPPED_TMP" 2>/dev/null
+            sync_rc=$?
+        fi
+        rm -f "$STRIPPED_TMP" 2>/dev/null || true
+        STRIPPED_TMP=""
+        [ "$sync_rc" -eq 0 ] && return 0
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+# Best-effort restore of the previous live config from the PREV_TMP copy
+# taken before any live change. Used when persistence fails after a
+# successful live apply, and when a failed syncconf may have left the
+# live interface in an unknown state.
+rollback_live() {
+    [ -n "$PREV_TMP" ] && [ -f "$PREV_TMP" ] || return 1
+    apply_live_from "$PREV_TMP"
+}
+
+# Roll the live interface back to the previous config, then report the
+# original failure ($1) via fail_apply. If the rollback ALSO fails, the
+# divergence is reported loudly as rollback-failed instead: live wg0 then
+# differs from the saved wg0.conf and needs manual reconciliation (the
+# next timer run still retries the candidate from the saved config).
+# Never returns.
+fail_with_rollback() {
+    rollback_code="$1"
+    if rollback_live; then
+        fail_apply "$rollback_code" 4
+    fi
+    echo "CRITICAL: could not restore previous wg0 config after $rollback_code; live wg0 may differ from wg0.conf — manual reconciliation required (next timer run retries from the saved config)" >&2
+    fail_apply "rollback-failed" 4
+}
 
 CHANGED=0
+PY_OK=1
+
+# Candidate config the rewrite produces. Apply mode keeps it beside wg0.conf so
+# the atomic rename works; preflight uses a temp file outside the config paths,
+# removed on every exit by the EXIT trap above.
+if [ "$MODE" = 'apply' ]; then
+    CANDIDATE="$CONF.tmp"
+    CANDIDATE_TMP=""
+else
+    CANDIDATE_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-preflight.XXXXXX" 2>/dev/null) || {
+        echo "ERROR: cannot create a temp candidate for preflight" >&2
+        exit 3
+    }
+    CANDIDATE="$CANDIDATE_TMP"
+fi
+
 if [ -f "$CONF" ]; then
-    CHANGED=$(python3 - "$CONF" "$PEERS_DIR" <<'PY'
+    if command -v python3 >/dev/null 2>&1; then
+        CHANGED=$(python3 - "$CONF" "$PEERS_DIR" "$CANDIDATE" <<'PY'
 import os
 import re
 import sys
 
-conf_path, peers_dir = sys.argv[1], sys.argv[2]
+conf_path, peers_dir, candidate_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
 BEGIN = '# BEGIN HOTBANDO MANAGED PEERS'
 END = '# END HOTBANDO MANAGED PEERS'
 BLOCK_RE = re.compile(r'# BEGIN HOTBANDO MANAGED PEERS.*?# END HOTBANDO MANAGED PEERS\n?', re.S)
 
 desired = []
-for name in sorted(os.listdir(peers_dir)):
+try:
+    peer_names = sorted(os.listdir(peers_dir))
+except OSError:
+    # Preflight mode never creates the peer directory; treat a missing one as
+    # "no descriptors" rather than failing the whole rewrite.
+    peer_names = []
+for name in peer_names:
     if not name.endswith('.peer'):
         continue
     path = os.path.join(peers_dir, name)
@@ -96,39 +319,297 @@ else:
 if updated == content:
     print('0')
 else:
-    tmp = conf_path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as handle:
+    with open(candidate_path, 'w', encoding='utf-8') as handle:
         handle.write(updated)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, conf_path)
+    os.chmod(candidate_path, 0o600)
     print('1')
 PY
 )
-fi
-
-if [ -f "$CONF" ]; then
-    if ip link show wg0 >/dev/null 2>&1; then
-        if [ "${CHANGED:-0}" = "1" ] || [ ! -f "$APPLIED_AT" ] || [ -f "$PEERS_DIR/.apply" ]; then
-            if ! wg syncconf wg0 <(wg-quick strip wg0) 2>/dev/null; then
-                wg syncconf wg0 <(wg-quick strip "$CONF") 2>/dev/null || true
-            fi
-            date +%s > "$APPLIED_AT"
-        fi
+        [ "${CHANGED:-0}" = '1' ] || CHANGED=0
     else
-        wg-quick up wg0 >/dev/null 2>&1 || true
-        date +%s > "$APPLIED_AT"
+        PY_OK=0
+        echo "ERROR: python3 is not installed; peer descriptors cannot be applied" >&2
     fi
 fi
+
+# The exact candidate config the apply would install. When the rewrite engine
+# made no change, the candidate is simply the current wg0.conf.
+if [ "$CHANGED" = '1' ] && [ -f "$CANDIDATE" ]; then
+    NEXT_CONF="$CANDIDATE"
+else
+    NEXT_CONF="$CONF"
+fi
+
+# ── PEER PREFLIGHT ────────────────────────────────────────────────────────
+# Snapshot live peers BEFORE touching wg0.conf, then compare that snapshot
+# with the candidate config. A live peer that would disappear from the file,
+# or whose AllowedIPs would change, blocks the apply. Only PUBLIC keys and
+# IPs are ever printed — [Interface] PrivateKey is never read by this check.
+PREFLIGHT_OUT=""
+PREFLIGHT_RC=0
+BLOCKED=0
+LIVE_TMP=""
+
+snapshot_live_peers() {
+    out="$1"
+    if ! command -v wg >/dev/null 2>&1; then
+        if command -v ip >/dev/null 2>&1 && ip link show wg0 >/dev/null 2>&1; then
+            echo "ERROR: wg0 exists but wireguard-tools (wg) is unavailable; cannot snapshot live peers" >&2
+            return 3
+        fi
+        : > "$out"
+        return 0
+    fi
+    wg show wg0 allowed-ips 2>/dev/null > "$out" || :
+    if command -v ip >/dev/null 2>&1 && ip link show wg0 >/dev/null 2>&1; then
+        while IFS= read -r pk; do
+            [ -n "$pk" ] || continue
+            grep -qF "$pk" "$out" 2>/dev/null || printf '%s\t\n' "$pk" >> "$out"
+        done < <(wg show wg0 peers 2>/dev/null)
+    fi
+    return 0
+}
+
+if [ -f "$NEXT_CONF" ]; then
+    LIVE_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-live.XXXXXX" 2>/dev/null) || {
+        echo "ERROR: cannot create a temp file for the live peer snapshot" >&2
+        rm -f "$CANDIDATE" 2>/dev/null || true
+        exit 3
+    }
+    if ! snapshot_live_peers "$LIVE_TMP"; then
+        rm -f "$LIVE_TMP" "$CANDIDATE" 2>/dev/null || true
+        exit 3
+    fi
+    LIVE_COUNT=$(grep -c . "$LIVE_TMP" 2>/dev/null); LIVE_COUNT=${LIVE_COUNT:-0}
+
+    PREFLIGHT_OUT=$(awk -v livepath="$LIVE_TMP" -v confpath="$NEXT_CONF" '
+        function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        function value_after_eq(line) { sub(/^[^=]*=[ \t]*/, "", line); return trim(line) }
+        function present(v, csv,   n, a, i) {
+            n = split(csv, a, "[,\t ]+")
+            for (i = 1; i <= n; i++) if (a[i] != "" && a[i] == v) return 1
+            return 0
+        }
+        function same_set(x, y,   n, a, i, cx, cy) {
+            cx = 0; cy = 0
+            n = split(x, a, "[,\t ]+")
+            for (i = 1; i <= n; i++) if (a[i] != "") { cx++; if (!present(a[i], y)) return 0 }
+            n = split(y, a, "[,\t ]+")
+            for (i = 1; i <= n; i++) if (a[i] != "") { cy++; if (!present(a[i], x)) return 0 }
+            return (cx == cy)
+        }
+        BEGIN {
+            while ((getline line < livepath) > 0) {
+                if (line == "") continue
+                tab = index(line, "\t")
+                pk = (tab > 0) ? substr(line, 1, tab - 1) : line
+                ips = (tab > 0) ? substr(line, tab + 1) : ""
+                if (pk == "") continue
+                if (pk in live) {
+                    if (ips != "") live[pk] = live[pk] "," ips
+                } else {
+                    live[pk] = ips
+                    order[++n_live] = pk
+                }
+            }
+            close(livepath)
+
+            in_peer = 0; cur_pk = ""; cur_ips = ""
+            while ((getline line < confpath) > 0) {
+                if (line ~ /^[ \t]*\[Peer\][ \t]*$/) {
+                    if (in_peer && cur_pk != "" && !(cur_pk in nxt)) nxt[cur_pk] = cur_ips
+                    in_peer = 1; cur_pk = ""; cur_ips = ""; continue
+                }
+                if (line ~ /^[ \t]*\[/) {
+                    if (in_peer && cur_pk != "" && !(cur_pk in nxt)) nxt[cur_pk] = cur_ips
+                    in_peer = 0; cur_pk = ""; cur_ips = ""; continue
+                }
+                if (in_peer && line ~ /^[ \t]*PublicKey[ \t]*=/) {
+                    cur_pk = value_after_eq(line)
+                } else if (in_peer && line ~ /^[ \t]*AllowedIPs[ \t]*=/) {
+                    cur_ips = value_after_eq(line)
+                }
+            }
+            if (in_peer && cur_pk != "" && !(cur_pk in nxt)) nxt[cur_pk] = cur_ips
+            close(confpath)
+
+            for (i = 1; i <= n_live; i++) {
+                pk = order[i]
+                live_ips = live[pk]
+                if (!(pk in nxt)) {
+                    printf "REMOVED\t%s\t%s\n", pk, (live_ips == "" ? "(none)" : live_ips)
+                    bad++
+                } else {
+                    next_ips = nxt[pk]
+                    if (live_ips == "" && next_ips != "") {
+                        printf "CHANGED\t%s\t%s\t%s\n", pk, "(none)", next_ips
+                        bad++
+                    } else if (live_ips != "" && next_ips == "") {
+                        printf "CHANGED\t%s\t%s\t%s\n", pk, live_ips, "(none)"
+                        bad++
+                    } else if (live_ips != "" && !same_set(live_ips, next_ips)) {
+                        printf "CHANGED\t%s\t%s\t%s\n", pk, live_ips, next_ips
+                        bad++
+                    }
+                }
+            }
+            exit (bad ? 1 : 0)
+        }')
+    PREFLIGHT_RC=$?
+    rm -f "$LIVE_TMP" 2>/dev/null || true
+else
+    LIVE_COUNT=0
+fi
+
+if [ "$PREFLIGHT_RC" -ne 0 ]; then
+    BLOCKED=1
+fi
+
+if [ "$PY_OK" -ne 1 ] && [ "$MODE" = 'preflight' ]; then
+    # No rewrite engine means we cannot know the candidate config; refuse.
+    echo "PREFLIGHT BLOCKED: python3 is unavailable — cannot verify the next config" >&2
+    BLOCKED=1
+fi
+
+if [ "$BLOCKED" = '1' ]; then
+    while IFS=$'\t' read -r kind pk ips extra; do
+        case "$kind" in
+            REMOVED) printf 'PREFLIGHT BLOCKED: live peer pubkey=%s allowed-ips=%s would be REMOVED\n' "$pk" "$ips" >&2 ;;
+            CHANGED) printf 'PREFLIGHT BLOCKED: live peer pubkey=%s allowed-ips=%s would be CHANGED to %s\n' "$pk" "$ips" "$extra" >&2 ;;
+        esac
+    done <<< "$PREFLIGHT_OUT"
+    COUNT=$(printf '%s\n' "$PREFLIGHT_OUT" | grep -c . 2>/dev/null); COUNT=${COUNT:-0}
+    echo "PREFLIGHT BLOCKED: $COUNT live peer(s) would be lost or changed — refusing to apply" >&2
+    rm -f "$CANDIDATE" 2>/dev/null || true
+    if [ "$MODE" = 'preflight' ]; then
+        echo "PREFLIGHT FAILED: wg0.conf and wg0 were not modified" >&2
+        exit 2
+    fi
+    # Apply mode: a peer-preservation refusal is deterministic, so consume
+    # the trigger so it cannot immediately re-arm the path unit in a loop;
+    # the 60s timer still re-evaluates (and re-publishes) every interval.
+    # Execution failures further below behave differently on purpose: they
+    # go through fail_apply, which PRESERVES .apply for retry. Publish
+    # read-only status so the dashboard can see the blocked state.
+    rm -f "$PEERS_DIR/.apply" 2>/dev/null || true
+    BLOCKED_JSON=$(printf '%s\n' "$PREFLIGHT_OUT" | awk -F'\t' 'NF > 1 { printf "%s\"%s\"", (c++ ? "," : ""), $2 }')
+    publish_status true "$BLOCKED_JSON"
+    exit 2
+fi
+
+if [ "$MODE" = 'preflight' ]; then
+    echo "PREFLIGHT OK: $LIVE_COUNT live peer(s) preserved; wg0.conf and wg0 were not modified"
+    exit 0
+fi
+
+# ── APPLY ─────────────────────────────────────────────────────────────────
+# Preflight passed. Transaction, in order, all under the lock taken above:
+#   validate candidate -> apply to LIVE wg0 -> persist atomically ->
+#   record timestamp -> publish success -> consume .apply.
+# The persist rename is atomic (same directory / same filesystem), but
+# there is NO atomicity across the kernel interface and the filesystem:
+# a crash between live apply and persist leaves live=candidate,
+# saved=previous. That window is closed on the reported paths here:
+# persistence failure triggers a live rollback to the previous config
+# before any failure is reported, and if the rollback also fails the
+# result is a loud rollback-failed report (status + CRITICAL journal line,
+# .apply preserved) — the next timer run recomputes the candidate from
+# the unchanged saved config and retries, reconciling the divergence.
+# A crash (power loss / SIGKILL) inside the window cannot be rolled back
+# by this script; on the next run CHANGED=1 again (saved config is still
+# the previous one), so the candidate is re-applied and persisted — the
+# only leftover is that the live interface briefly ran the candidate
+# while wg0.conf still described the previous config.
+if [ "$PY_OK" -ne 1 ]; then
+    # No rewrite engine: the candidate is unknown, so "no change" would be
+    # a guess. Refuse like preflight mode already does.
+    fail_apply "python3-unavailable" 3
+fi
+if [ ! -f "$CONF" ]; then
+    fail_apply "config-missing" 3
+fi
+if [ "$CHANGED" = '1' ] && [ ! -f "$CANDIDATE" ]; then
+    fail_apply "invalid-candidate" 4
+fi
+
+# Preserve the currently persisted config for rollback BEFORE any live
+# change. A copy that cannot be taken means rollback would be impossible,
+# so refuse while nothing has been touched yet.
+PREV_TMP=$(mktemp "${TMPDIR:-/tmp}/hotbando-wg-prev.XXXXXX" 2>/dev/null) || fail_apply "backup-failed" 3
+chmod 600 "$PREV_TMP" 2>/dev/null || true
+if ! cp "$CONF" "$PREV_TMP" 2>/dev/null; then
+    fail_apply "backup-failed" 3
+fi
+
+# NEXT_CONF is the candidate file when CHANGED=1, else wg0.conf itself.
+if ! validate_candidate "$NEXT_CONF"; then
+    fail_apply "invalid-candidate" 4
+fi
+
+APPLY_NEEDED=0
+if [ "$CHANGED" = '1' ] || [ ! -f "$APPLIED_AT" ] || [ -f "$PEERS_DIR/.apply" ]; then
+    APPLY_NEEDED=1
+fi
+
+INTERFACE_UP=0
+STARTED=0
+if command -v ip >/dev/null 2>&1 && ip link show wg0 >/dev/null 2>&1; then
+    INTERFACE_UP=1
+fi
+
+if [ "$INTERFACE_UP" -eq 0 ]; then
+    # wg-quick up wg0 reads the persisted wg0.conf by name — by design
+    # still the PREVIOUS config here, because persistence happens only
+    # after a successful live apply. Bring the interface up with it (its
+    # result is checked; a failed start records no success), then apply
+    # the candidate live immediately below. The rewrite engine only ever
+    # changes the managed peer block, so the candidate's [Interface]
+    # section is identical to the persisted one used for bring-up.
+    if ! wg-quick up wg0 >/dev/null 2>&1; then
+        fail_apply "wg-quick-up-failed" 4
+    fi
+    if command -v ip >/dev/null 2>&1 && ! ip link show wg0 >/dev/null 2>&1; then
+        fail_apply "wg-quick-up-failed" 4
+    fi
+    INTERFACE_UP=1
+    STARTED=1
+fi
+
+if [ "$APPLY_NEEDED" -eq 1 ]; then
+    if ! apply_live_from "$NEXT_CONF"; then
+        # Both syncconf attempts failed. A parse-level failure normally
+        # leaves the live interface untouched, but do not rely on it:
+        # best-effort restore of the previous live config first.
+        fail_with_rollback "syncconf-failed"
+    fi
+
+    # Live wg0 now runs the candidate. Persist it atomically only now.
+    # A candidate that vanished between validation and now (or a failed
+    # rename) is a persistence failure like any other: roll back and
+    # report it — never fall through to the success recording below.
+    if [ "$CHANGED" = '1' ]; then
+        if [ ! -f "$CANDIDATE" ]; then
+            fail_with_rollback "persist-failed"
+        fi
+        chmod 600 "$CANDIDATE" 2>/dev/null || true
+        if ! mv -f "$CANDIDATE" "$CONF"; then
+            fail_with_rollback "persist-failed"
+        fi
+    fi
+
+    if ! date +%s > "$APPLIED_AT"; then
+        fail_apply "timestamp-failed" 4
+    fi
+elif [ "$STARTED" -eq 1 ]; then
+    # Interface had to be started in this run and already runs the
+    # (unchanged) persisted config: record the bring-up, as before.
+    if ! date +%s > "$APPLIED_AT"; then
+        fail_apply "timestamp-failed" 4
+    fi
+fi
+
+# Full success (or a verified no-change run): only now consume the trigger
+# and publish the successful status.
 rm -f "$PEERS_DIR/.apply" 2>/dev/null || true
 
-RUNNING=false
-ip link show wg0 >/dev/null 2>&1 && RUNNING=true
-PEERS=$(wg show wg0 peers 2>/dev/null | wc -l)
-ACTIVE=$(wg show wg0 latest-handshakes 2>/dev/null | awk '$2 > 0' | wc -l)
-HANDSHAKES=$(wg show wg0 latest-handshakes 2>/dev/null \
-    | awk 'BEGIN { sep = "" } { printf "%s\"%s\":%s", sep, $1, $2; sep = "," }')
-ALLOWED_JSON=$(wg show wg0 allowed-ips 2>/dev/null \
-    | awk -F'[ \t]+' 'BEGIN { sep = "" } { for (i = 2; i <= NF; i++) { split($i, a, "/"); if (a[1] != "") { printf "%s\"%s\"", sep, a[1]; sep = "," } } }')
-
-printf '{"running":%s,"wgPeers":%d,"activePeers":%d,"peerHandshakes":{%s},"allowedIps":[%s],"updatedAt":%d}\n' \
-    "$RUNNING" "$PEERS" "$ACTIVE" "$HANDSHAKES" "$ALLOWED_JSON" "$(date +%s)" > "$STATUS"
+publish_status false ""
